@@ -7,6 +7,7 @@ use App\Libraries\Email_lib;
 use App\Libraries\Sale_lib;
 use App\Libraries\Tax_lib;
 use App\Libraries\Token_lib;
+use App\Libraries\UBLGenerator;
 use App\Models\Customer;
 use App\Models\Customer_rewards;
 use App\Models\Dinner_table;
@@ -892,15 +893,45 @@ class Sales extends Secure_Controller
             $text = $this->token_lib->render($text, $tokens);
             $sale_data['mimetype'] = mime_content_type(FCPATH . 'uploads/' . $this->config['company_logo']);
 
-            // Generate email attachment: invoice in PDF format
-            $view = Services::renderer();
-            $html = $view->setData($sale_data)->render("sales/$type" . '_email', $sale_data);
+            $attachments = [];
+            $invoiceFormat = $this->config['invoice_format'] ?? 'pdf_only';
 
-            // Load PDF helper
-            helper(['dompdf', 'file']);
-            $filename = sys_get_temp_dir() . '/' . lang('Sales.' . $type) . '-' . str_replace('/', '-', $number) . '.pdf';
-            if (file_put_contents($filename, create_pdf($html)) !== false) {
-                $result = $this->email_lib->sendEmail($to, $subject, $text, $filename);
+            if ($invoiceFormat === 'pdf_only' || $invoiceFormat === 'both') {
+                $view = Services::renderer();
+                $html = $view->setData($sale_data)->render("sales/$type" . '_email', $sale_data);
+
+                helper(['dompdf', 'file']);
+                $filename = sys_get_temp_dir() . '/' . lang('Sales.' . $type) . '-' . str_replace('/', '-', $number) . '.pdf';
+                if (file_put_contents($filename, create_pdf($html)) !== false) {
+                    $attachments[] = $filename;
+                }
+            }
+
+            if ($invoiceFormat === 'ubl_only' || $invoiceFormat === 'both') {
+                require(ROOTPATH . 'vendor/autoload.php');
+                $ublGenerator = new UBLGenerator();
+
+                try {
+                    $xml = $ublGenerator->generateUblInvoice($sale_data);
+                    $ublFilename = sys_get_temp_dir() . '/' . lang('Sales.' . $type) . '-' . str_replace('/', '-', $number) . '.xml';
+                    if (file_put_contents($ublFilename, $xml) !== false) {
+                        $attachments[] = $ublFilename;
+                    }
+                } catch (\Exception $e) {
+                    log_message('error', 'UBL attachment generation failed: ' . $e->getMessage());
+                }
+            }
+
+            if (!empty($attachments)) {
+                if (count($attachments) === 1) {
+                    $result = $this->email_lib->sendEmail($to, $subject, $text, $attachments[0]);
+                } else {
+                    $result = $this->email_lib->sendMultipleAttachments($to, $subject, $text, $attachments);
+                }
+
+                foreach ($attachments as $attachment) {
+                    @unlink($attachment);
+                }
             }
 
             $message = lang($result ? "Sales." . $type . "_sent" : "Sales." . $type . "_unsent") . ' ' . $to;
@@ -1259,6 +1290,43 @@ class Sales extends Secure_Controller
         $this->sale_lib->clear_all();
 
         return view('sales/' . $data['invoice_view'], $data);
+    }
+
+    /**
+     * Generate and download UBL invoice
+     *
+     * @param int $sale_id
+     * @return ResponseInterface
+     * @throws \Exception
+     */
+    public function getUBLInvoice(int $sale_id): ResponseInterface
+    {
+        $sale_info = $this->sale->get_info($sale_id)->getRowArray();
+        
+        if (empty($sale_info)) {
+            return $this->response->setStatusCode(404)->setBody(lang('Sales.sale_not_found'));
+        }
+
+        $sale_data = $this->_load_sale_data($sale_id);
+
+        helper(['file']);
+        
+        require(ROOTPATH . 'vendor/autoload.php');
+        $ublGenerator = new UBLGenerator();
+
+        try {
+            $xml = $ublGenerator->generateUblInvoice($sale_data);
+
+            $filename = lang('Sales.invoice') . '-' . str_replace('/', '-', $sale_data['invoice_number']) . '.xml';
+
+            return $this->response
+                ->setHeader('Content-Type', 'application/xml')
+                ->setHeader('Content-Disposition', 'attachment; filename="' . $filename . '"')
+                ->setBody($xml);
+        } catch (\Exception $e) {
+            log_message('error', 'UBL generation failed: ' . $e->getMessage());
+            return $this->response->setStatusCode(500)->setBody($e->getMessage());
+        }
     }
 
     /**
